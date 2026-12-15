@@ -89,10 +89,31 @@ make_shared() {  # make_shared <account-dir> <item>
     [ "$(readlink "$p")" = "$s" ] && return 0
     rm "$p"
   elif [ -e "$p" ]; then
-    merge_into "$p" "$s"
+    if [ "$2" = skills ] && [ -d "$p" ] && ! keep_own_skills "$1"; then
+      # not shared: drop links into the shared folder, keep the rest only in the backup
+      find "$p" -mindepth 1 -maxdepth 1 -type l -delete 2>/dev/null || true
+    else
+      merge_into "$p" "$s"
+    fi
     backup "$p" "$(basename "$1" | sed "s/^\.claude-//")-$2"
   fi
   ln -sfn "$s" "$p"
+}
+
+keep_own_skills() {  # keep_own_skills <account-dir>  — ask before an account's own skills become shared
+  local acct own=() s name
+  acct=$(basename "$1" | sed "s/^\.claude-//")
+  while IFS= read -r s; do
+    name=$(basename "$s")
+    [ -e "$SHARED/skills/$name" ] || own+=("$name")
+  done < <(find "$1/skills" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort)
+  [ ${#own[@]} -eq 0 ] && return 0
+  warn "'$acct' has skills of its own: ${own[*]}"
+  info "Skills are now shared, so these would become available to every account."
+  case "$(ask "  Share them with every account? (n = keep them only in $BACKUP)" "y")" in
+    y|Y|yes) return 0 ;;
+    *)       info "not shared; '$acct' skills stay in $BACKUP/$acct-skills"; return 1 ;;
+  esac
 }
 
 make_separate() {  # make_separate <account-dir> <item>
@@ -175,8 +196,15 @@ fi
 # 3. Questions (defaults come from the previous run, if any)
 # ------------------------------------------------------------------------------------------
 
-CA_ACCOUNTS="office dea"; CA_DEFAULT="office"; CA_SKILLS_MODE="both"; CA_SHARE_CONFIG="yes"
+CA_ACCOUNTS="office dea"; CA_DEFAULT="office"; CA_SKILLS_MODE="both"; CA_SHARE_CONFIG="yes"; CA_ALIASES=""
 [ -f "$CONF" ] && . "$CONF"
+
+alias_of() {  # alias_of <account>  — its command name, from CA_ALIASES ("account:alias ...")
+  local pair
+  for pair in $CA_ALIASES; do [ "${pair%%:*}" = "$1" ] && { echo "${pair#*:}"; return; }; done
+  echo "claude-$1"
+}
+RESERVED_CMDS=" claude ca claude-usage claude-accounts add-skill remove-skill skills-list skills-sync "
 
 echo
 say "Accounts"
@@ -193,6 +221,23 @@ CA_ACCOUNTS="${ACCTS[*]}"
 case " $CA_ACCOUNTS " in *" $CA_DEFAULT "*) ;; *) CA_DEFAULT="${ACCTS[0]}" ;; esac
 CA_DEFAULT=$(ask "  Default account (used by plain 'claude')" "$CA_DEFAULT")
 case " $CA_ACCOUNTS " in *" $CA_DEFAULT "*) ;; *) die "'$CA_DEFAULT' is not one of: $CA_ACCOUNTS" ;; esac
+
+echo
+say "Commands"
+info "Each account gets its own command that starts Claude Code with it."
+info "Plain 'claude' always starts the default account ($CA_DEFAULT)."
+new_aliases=""; seen=" "
+for a in "${ACCTS[@]}"; do
+  al=$(ask "  Command for '$a'" "$(alias_of "$a")")
+  [[ "$al" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || die "Invalid command name '$al' (letters, numbers, - and _, starting with a letter)."
+  case "$RESERVED_CMDS" in *" $al "*) die "'$al' is already used by this setup. Pick another name." ;; esac
+  case "$seen" in *" $al "*) die "'$al' is given to two accounts." ;; esac
+  case "$(type -t "$al" 2>/dev/null || true)" in
+    builtin|keyword|file) die "'$al' is already a command on this system ($(type -t "$al")). Pick another name." ;;
+  esac
+  seen+="$al "; new_aliases+="$a:$al "
+done
+CA_ALIASES="${new_aliases% }"
 
 echo
 say "Skills"
@@ -291,6 +336,7 @@ CA_ACCOUNTS="$CA_ACCOUNTS"
 CA_DEFAULT="$CA_DEFAULT"
 CA_SKILLS_MODE="$CA_SKILLS_MODE"
 CA_SHARE_CONFIG="$CA_SHARE_CONFIG"
+CA_ALIASES="$CA_ALIASES"
 EOF
 
 SHELL_FILE="$STATE/shell.sh"
@@ -300,10 +346,11 @@ SHELL_FILE="$STATE/shell.sh"
   echo "CLAUDE_ACCOUNTS_SKILLS_MODE=$CA_SKILLS_MODE"
   echo "__ca_default() { echo $CA_DEFAULT; }"
   printf '__ca_accounts() { printf "%%s\\n"'; for a in "${ACCTS[@]}"; do printf ' %s' "$a"; done; echo '; }'
+  printf '__ca_alias() { case "$1" in'; for a in "${ACCTS[@]}"; do printf ' %s) echo %s ;;' "$a" "$(alias_of "$a")"; done; echo ' *) echo "claude-$1" ;; esac; }'
   for a in "${ACCTS[@]}"; do
-    echo "alias claude-$a='CLAUDE_CONFIG_DIR=\$HOME/.claude-$a command claude'"
+    echo "alias $(alias_of "$a")='CLAUDE_CONFIG_DIR=\$HOME/.claude-$a command claude'"
   done
-  echo "alias claude='claude-$CA_DEFAULT'"
+  echo "alias claude='CLAUDE_CONFIG_DIR=\$HOME/.claude-$CA_DEFAULT command claude'"
   cat << 'FUNCS'
 
 __ca_is_account() { __ca_accounts | grep -qx -- "$1"; }
@@ -389,10 +436,21 @@ add-skill() {
 remove-skill() {
   local name="${1:-}" target="${2:-all}" a
   [ -z "$name" ] && { echo "Usage: remove-skill <name> [account|all]"; return 1; }
+  case "$name" in */*|.|..) echo "Invalid skill name: $name"; return 1 ;; esac
+  if [ "$target" != all ] && ! __ca_is_account "$target"; then echo "Unknown account: $target"; return 1; fi
   if [ "$target" = all ]; then
     rm -rf "$HOME/.claude-shared/skills/$name"
     for a in $(__ca_accounts); do rm -rf "$HOME/.claude-$a/skills/$name"; done
   else
+    # In "shared" mode the account's skills folder is the shared one, and in "both" mode
+    # skills-sync would link a shared skill straight back: either way it is not per-account.
+    if [ "$CLAUDE_ACCOUNTS_SKILLS_MODE" = shared ] || \
+       { [ "$CLAUDE_ACCOUNTS_SKILLS_MODE" = both ] && [ -L "$HOME/.claude-$target/skills/$name" ]; }; then
+      echo "'$name' is a shared skill, used by every account. To remove it everywhere:"
+      echo "  remove-skill $name all"
+      return 1
+    fi
+    if [ ! -e "$HOME/.claude-$target/skills/$name" ]; then echo "'$name' is not installed for: $target"; return 1; fi
     rm -rf "$HOME/.claude-$target/skills/$name"
   fi
   skills-sync
@@ -421,7 +479,7 @@ claude-accounts() {
   echo "Skills mode:  $CLAUDE_ACCOUNTS_SKILLS_MODE"
   for a in $(__ca_accounts); do
     f="$HOME/.claude-$a/.credentials.json"
-    if [ -s "$f" ]; then echo "  $a: logged in   (claude-$a)"; else echo "  $a: NOT logged in   (run: claude-$a)"; fi
+    if [ -s "$f" ]; then echo "  $a: logged in   ($(__ca_alias "$a"))"; else echo "  $a: NOT logged in   (run: $(__ca_alias "$a"))"; fi
   done
 }
 FUNCS
@@ -446,6 +504,7 @@ if [ -f "$CONF" ]; then
   . "$CONF"
   for a in $CA_ACCOUNTS; do ACCOUNTS+=("$a:$HOME/.claude-$a"); done
 fi
+alias_of() { local p; for p in ${CA_ALIASES:-}; do [ "${p%%:*}" = "$1" ] && { echo "${p#*:}"; return; }; done; echo "claude-$1"; }
 [ ${#ACCOUNTS[@]} -eq 0 ] && { echo "No accounts configured. Run install-claude-accounts.sh first."; exit 1; }
 
 ENDPOINT="https://api.anthropic.com/api/oauth/usage"
@@ -533,16 +592,16 @@ for entry in "${ACCOUNTS[@]}"; do
   status=""; body=""; plan=""; expires=0
 
   if [ ! -f "$cred" ]; then
-    status="not logged in (run: claude-$name, then /login)"
+    status="not logged in (run: $(alias_of "$name"), then /login)"
   else
     token=$(jq -r '.claudeAiOauth.accessToken // empty' "$cred")
     plan=$(jq -r '.claudeAiOauth.subscriptionType // "unknown"' "$cred")
     expires=$(jq -r '.claudeAiOauth.expiresAt // 0' "$cred"); expires=${expires%.*}
 
     if [ -z "$token" ]; then
-      status="no login token (run: claude-$name, then /login)"
+      status="no login token (run: $(alias_of "$name"), then /login)"
     elif (( expires > 0 && expires / 1000 < NOW )); then
-      status="login token expired (open claude-$name once to refresh it)"
+      status="login token expired (open $(alias_of "$name") once to refresh it)"
     else
       resp=$(curl -sS --max-time 10 -w '\n%{http_code}' "$ENDPOINT" \
         -H "Authorization: Bearer $token" \
@@ -635,7 +694,7 @@ if [ ${#missing[@]} -gt 0 ] && [ "$YES" = 0 ] && [ -r /dev/tty ]; then
       read -r -p "    Press Enter to start..." _ </dev/tty || true
       CLAUDE_CONFIG_DIR="$HOME/.claude-$a" claude </dev/tty || true
       if [ -s "$HOME/.claude-$a/.credentials.json" ]; then say "'$a' logged in."
-      else warn "'$a' is not logged in yet. Later run: claude-$a"; fi
+      else warn "'$a' is not logged in yet. Later run: $(alias_of "$a")"; fi
     done
   fi
 fi
@@ -648,7 +707,7 @@ echo
 say "All done. Open a NEW terminal (or run: source ~/.zshrc), then use:"
 echo
 printf '  %-34s %s\n' "claude" "start Claude Code with '$CA_DEFAULT'"
-for a in "${ACCTS[@]}"; do printf '  %-34s %s\n' "claude-$a" "start Claude Code with '$a'"; done
+for a in "${ACCTS[@]}"; do printf '  %-34s %s\n' "$(alias_of "$a")" "start Claude Code with '$a'"; done
 printf '  %-34s %s\n' "ca" "pick an account from a menu"
 printf '  %-34s %s\n' "claude-usage  [--short|--watch]" "usage limits of all accounts"
 printf '  %-34s %s\n' "claude-accounts" "show accounts and login status"
